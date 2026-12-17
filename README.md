@@ -7,13 +7,13 @@ LosslessSwitcher.
 ## How it works
 
 - Runs a **live filtered stream** of Apple Music's unified log
-  (`/usr/bin/log stream --predicate ...`) and parses the
+  (`/usr/bin/log stream --predicate ...`), staging each track's format from
   `Creating AudioQueue with format: ... sampleRate:NNN` and
-  `ACAppleLosslessDecoder ... from N-bit source` lines that fire the moment a
-  track's audio pipeline is built. Streaming (vs. polling the log store on a
-  timer) means detections arrive within milliseconds and none are missed.
-- On startup it also scans the last 5 minutes of logs so the currently playing
-  track is picked up immediately.
+  `ACAppleLosslessDecoder ... from N-bit source` by queue ID and only switching
+  once `starting active audio queue` fires — so pre-buffered upcoming tracks
+  don't switch the DAC early and interrupt the current song.
+- On startup it also scans the last 10 minutes of logs so the currently playing
+  track (and any already-preloaded queue) is picked up immediately.
 - Sets the output device's nominal sample rate via CoreAudio
   (`kAudioDevicePropertyNominalSampleRate`). If the exact rate isn't supported,
   it picks the best rate in the same family (e.g. 88.2 for a 176.4 track on a

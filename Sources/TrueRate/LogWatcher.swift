@@ -1,15 +1,98 @@
 import Foundation
 
 /// Watches Apple Music's unified log output live via `/usr/bin/log stream`
-/// and reports the sample rate / bit depth of each track as its audio queue
-/// is created. Streaming (rather than polling the log store on a timer) means
-/// events arrive within milliseconds of the track starting and none are missed.
+/// and reports the sample rate / bit depth of each track when its audio queue
+/// actually starts playing. Apple Music pre-creates AudioQueues ~10-15s before
+/// a track transition for gapless buffering, so detections are staged by queue
+/// pipeline ID (e.g. `RP/FT.127`) and only emitted on `starting active audio queue`.
 final class LogWatcher {
 
-    struct Detection {
+    struct Detection: Equatable {
         let sampleRate: Int
         let bitDepth: Int?
         let codec: String?
+    }
+
+    enum LogEvent: Equatable {
+        case queueCreated(queueID: String?, sampleRate: Int, codec: String, threadID: Int64?)
+        case decoderFormat(sampleRate: Int, bitDepth: Int, codec: String, threadID: Int64?)
+        case queueStarted(queueID: String)
+    }
+
+    /// Correlates AudioQueue creation, ALAC decoder format lines, and queue
+    /// activation so preloaded tracks don't trigger early sample rate switches.
+    struct QueueTracker {
+        private static let maxCachedQueues = 64
+
+        private var stagedQueues: [String: Detection] = [:]
+        private var queueOrder: [String] = []
+        private var lastQueueByThread: [Int64: String] = [:]
+        private(set) var activeQueueID: String?
+        private(set) var lastActiveDetection: Detection?
+
+        mutating func process(_ event: LogEvent) -> Detection? {
+            switch event {
+            case let .queueCreated(queueID, sampleRate, codec, threadID):
+                let detection = Detection(sampleRate: sampleRate, bitDepth: nil, codec: codec)
+                guard let queueID else {
+                    // Fallback if a future macOS log omits the pipeline ID.
+                    lastActiveDetection = detection
+                    return detection
+                }
+                cache(detection, for: queueID)
+                if let threadID {
+                    lastQueueByThread[threadID] = queueID
+                }
+                return nil
+
+            case let .decoderFormat(sampleRate, bitDepth, codec, threadID):
+                let updated = Detection(sampleRate: sampleRate, bitDepth: bitDepth, codec: codec)
+                // Attach bit depth to the queue being created on this thread,
+                // or fall back to the most recently staged queue with matching rate.
+                let targetID: String? =
+                    threadID.flatMap { lastQueueByThread[$0] }
+                    ?? queueOrder.last(where: { stagedQueues[$0]?.sampleRate == sampleRate })
+                if let targetID {
+                    cache(updated, for: targetID)
+                    if targetID == activeQueueID {
+                        lastActiveDetection = updated
+                        return updated
+                    }
+                    return nil
+                }
+                return nil
+
+            case let .queueStarted(queueID):
+                activeQueueID = queueID
+                guard let detection = stagedQueues[queueID] else { return nil }
+                lastActiveDetection = detection
+                return detection
+            }
+        }
+
+        /// Seeds staged queues from recent log history without overwriting
+        /// anything already seen on the live stream.
+        mutating func mergeStaged(from other: QueueTracker) {
+            for queueID in other.queueOrder {
+                guard stagedQueues[queueID] == nil, let detection = other.stagedQueues[queueID]
+                else { continue }
+                cache(detection, for: queueID)
+            }
+            for (tid, queueID) in other.lastQueueByThread where lastQueueByThread[tid] == nil {
+                lastQueueByThread[tid] = queueID
+            }
+        }
+
+        private mutating func cache(_ detection: Detection, for queueID: String) {
+            if stagedQueues[queueID] == nil {
+                queueOrder.append(queueID)
+                if queueOrder.count > Self.maxCachedQueues {
+                    let evicted = queueOrder.removeFirst()
+                    stagedQueues.removeValue(forKey: evicted)
+                }
+            }
+            stagedQueues[queueID] = detection
+        }
     }
 
     /// Called on the main queue for every detection.
@@ -21,16 +104,21 @@ final class LogWatcher {
     private var process: Process?
     private var lineBuffer = Data()
     private var shouldRun = false
+    private var tracker = QueueTracker()
+    private var hasLiveDetection = false
 
     private static let predicate =
-        #"process == "Music" AND (eventMessage CONTAINS "Creating AudioQueue with format" OR eventMessage CONTAINS "Input format: ")"#
+        #"process == "Music" AND (eventMessage CONTAINS "Creating AudioQueue with format" OR eventMessage CONTAINS "Input format: " OR eventMessage CONTAINS "starting active audio queue")"#
 
-    // "Creating AudioQueue with format:'qlac', framesPerPacket:4096, sampleRate:44100, ..."
+    // "[0x7a1d659800:0x7a1f51ce00] RP/FT.127 Creating AudioQueue with format:'qlac', framesPerPacket:4096, sampleRate:48000, ..."
     private static let queueRegex = try! NSRegularExpression(
-        pattern: #"Creating AudioQueue with format:'([^']+)'.*?sampleRate:(\d+)"#)
+        pattern: #"(?:\]\s+(\S+)\s+)?Creating AudioQueue with format:'([^']+)'.*?sampleRate:(\d+)"#)
     // "Input format:  2 ch,  44100 Hz, alac (0x00000001) from 16-bit source, ..."
     private static let decoderRegex = try! NSRegularExpression(
         pattern: #"Input format:\s+\d+ ch,\s+(\d+) Hz,\s+(\w+).*?from (\d+)-bit source"#)
+    // "[0x7a1d659800:0x7a1f51ce00:0x7a3ba39900] RP/FT.127 starting active audio queue mediaStartTime:0.000 ..."
+    private static let startRegex = try! NSRegularExpression(
+        pattern: #"\]\s+(\S+)\s+starting active audio queue"#)
 
     func start() {
         shouldRun = true
@@ -81,14 +169,15 @@ final class LogWatcher {
         }
     }
 
-    /// On startup, look a few minutes back so the currently-playing track is
-    /// picked up immediately instead of waiting for the next track change.
+    /// On startup, look back a few minutes so the currently-playing track is
+    /// picked up immediately and any already-preloaded queue is staged before
+    /// it starts playing.
     private func primeFromRecentHistory() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/usr/bin/log")
             p.arguments = [
-                "show", "--last", "5m", "--predicate", Self.predicate, "--style", "ndjson",
+                "show", "--last", "10m", "--predicate", Self.predicate, "--style", "ndjson",
             ]
             let pipe = Pipe()
             p.standardOutput = pipe
@@ -97,19 +186,30 @@ final class LogWatcher {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
             guard let text = String(data: data, encoding: .utf8) else { return }
-            var last: Detection?
-            var lastBits: Detection?
+            var historyTracker = QueueTracker()
             for line in text.split(separator: "\n") {
-                guard let message = Self.eventMessage(fromNDJSONLine: String(line)) else {
-                    continue
-                }
-                if let d = Self.parse(message: message) {
-                    if d.bitDepth != nil { lastBits = d }
-                    last = d
-                }
+                guard let entry = Self.logEntry(fromNDJSONLine: String(line)),
+                    let event = Self.parse(message: entry.message, threadID: entry.threadID)
+                else { continue }
+                _ = historyTracker.process(event)
             }
-            if let detection = lastBits ?? last {
-                DispatchQueue.main.async { self?.onDetect?(detection) }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.tracker.mergeStaged(from: historyTracker)
+                guard !self.hasLiveDetection else { return }
+                // If the live stream already saw a queue start before history
+                // finished loading, resolve that active queue first.
+                let detection: Detection?
+                if let liveActive = self.tracker.activeQueueID,
+                    let resolved = self.tracker.process(.queueStarted(queueID: liveActive))
+                {
+                    detection = resolved
+                } else {
+                    detection = historyTracker.lastActiveDetection
+                }
+                if let detection {
+                    self.onDetect?(detection)
+                }
             }
         }
     }
@@ -120,23 +220,35 @@ final class LogWatcher {
             let lineData = lineBuffer[lineBuffer.startIndex..<nl]
             lineBuffer.removeSubrange(lineBuffer.startIndex...nl)
             guard let line = String(data: lineData, encoding: .utf8),
-                let message = Self.eventMessage(fromNDJSONLine: line),
-                let detection = Self.parse(message: message)
+                let entry = Self.logEntry(fromNDJSONLine: line),
+                let event = Self.parse(message: entry.message, threadID: entry.threadID)
             else { continue }
-            DispatchQueue.main.async { self.onDetect?(detection) }
+            DispatchQueue.main.async {
+                if let detection = self.tracker.process(event) {
+                    self.hasLiveDetection = true
+                    self.onDetect?(detection)
+                }
+            }
         }
     }
 
-    private static func eventMessage(fromNDJSONLine line: String) -> String? {
+    private static func logEntry(fromNDJSONLine line: String) -> (message: String, threadID: Int64?)? {
         guard line.hasPrefix("{"),
             let data = line.data(using: .utf8),
-            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let message = obj["eventMessage"] as? String
         else { return nil }
-        return obj["eventMessage"] as? String
+        let threadID = (obj["threadID"] as? NSNumber)?.int64Value
+        return (message, threadID)
     }
 
-    static func parse(message: String) -> Detection? {
+    static func parse(message: String, threadID: Int64? = nil) -> LogEvent? {
         let range = NSRange(message.startIndex..., in: message)
+        if let m = startRegex.firstMatch(in: message, range: range),
+            let idRange = Range(m.range(at: 1), in: message)
+        {
+            return .queueStarted(queueID: String(message[idRange]))
+        }
         if let m = decoderRegex.firstMatch(in: message, range: range),
             let rateRange = Range(m.range(at: 1), in: message),
             let codecRange = Range(m.range(at: 2), in: message),
@@ -144,16 +256,25 @@ final class LogWatcher {
             let rate = Int(message[rateRange]),
             let bits = Int(message[bitsRange])
         {
-            return Detection(
-                sampleRate: rate, bitDepth: bits, codec: String(message[codecRange]))
+            return .decoderFormat(
+                sampleRate: rate,
+                bitDepth: bits,
+                codec: String(message[codecRange]),
+                threadID: threadID
+            )
         }
         if let m = queueRegex.firstMatch(in: message, range: range),
-            let codecRange = Range(m.range(at: 1), in: message),
-            let rateRange = Range(m.range(at: 2), in: message),
+            let codecRange = Range(m.range(at: 2), in: message),
+            let rateRange = Range(m.range(at: 3), in: message),
             let rate = Int(message[rateRange])
         {
-            return Detection(
-                sampleRate: rate, bitDepth: nil, codec: String(message[codecRange]))
+            let queueID = Range(m.range(at: 1), in: message).map { String(message[$0]) }
+            return .queueCreated(
+                queueID: queueID,
+                sampleRate: rate,
+                codec: String(message[codecRange]),
+                threadID: threadID
+            )
         }
         return nil
     }
