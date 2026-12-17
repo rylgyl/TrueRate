@@ -38,6 +38,9 @@ final class SwitchController: ObservableObject {
     @Published var pauseOnSwitch: Bool {
         didSet { UserDefaults.standard.set(pauseOnSwitch, forKey: "pauseOnSwitch") }
     }
+    @Published var settleDelayMs: Int {
+        didSet { UserDefaults.standard.set(settleDelayMs, forKey: "settleDelayMs") }
+    }
     @Published var isListening = false
     @Published var history: [SwitchEvent] = []
     @Published var trackName: String?
@@ -52,16 +55,25 @@ final class SwitchController: ObservableObject {
         return abs(target - dev) < 1
     }
 
+    private struct PendingResume {
+        let deviceID: AudioDeviceID
+        let targetRate: Double
+        let generation: Int
+        var didPause: Bool?
+        var rateConfirmed: Bool
+    }
+
     private let logWatcher = LogWatcher()
     private let hardwareObserver = AudioHardwareObserver()
     private let musicController = MusicController()
     private var pendingSwitch: (deviceID: AudioDeviceID, targetRate: Double)?
-    private var pendingResume: (deviceID: AudioDeviceID, targetRate: Double, generation: Int)?
+    private var pendingResume: PendingResume?
     private var pendingSwitchGeneration = 0
 
     init() {
         autoSwitch = (UserDefaults.standard.object(forKey: "autoSwitch") as? Bool) ?? true
         pauseOnSwitch = (UserDefaults.standard.object(forKey: "pauseOnSwitch") as? Bool) ?? true
+        settleDelayMs = (UserDefaults.standard.object(forKey: "settleDelayMs") as? Int) ?? 150
         launchAtLogin = SMAppService.mainApp.status == .enabled
 
         refreshDevices()
@@ -99,18 +111,14 @@ final class SwitchController: ObservableObject {
             {
                 pendingSwitch = nil
             }
-            if let resume = pendingResume,
+            if var resume = pendingResume,
                 resume.deviceID == id,
                 let deviceRate,
                 abs(deviceRate - resume.targetRate) < 1
             {
-                let generation = resume.generation
-                pendingResume = nil
-                // Give USB DACs a brief moment to unmute after CoreAudio reports the new rate.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                    guard let self, self.pendingSwitchGeneration == generation else { return }
-                    self.musicController.rewindAndPlay()
-                }
+                resume.rateConfirmed = true
+                pendingResume = resume
+                maybeScheduleResume(generation: resume.generation)
             }
         } else {
             deviceRate = nil
@@ -162,55 +170,54 @@ final class SwitchController: ObservableObject {
         pendingSwitch = (deviceID, target)
         pendingResume = nil
 
-        if pauseOnSwitch && isTrackStart {
-            musicController.pauseIfPlaying { [weak self] didPause in
-                Task { @MainActor in
-                    guard let self, self.pendingSwitchGeneration == generation else { return }
-                    self.performSwitch(
-                        deviceID: deviceID,
-                        current: current,
-                        target: target,
-                        generation: generation,
-                        didPause: didPause
-                    )
-                }
-            }
-        } else {
-            performSwitch(
-                deviceID: deviceID,
-                current: current,
-                target: target,
-                generation: generation,
-                didPause: false
-            )
-        }
-    }
+        let shouldPause = pauseOnSwitch && isTrackStart
 
-    private func performSwitch(
-        deviceID: AudioDeviceID,
-        current: Double,
-        target: Double,
-        generation: Int,
-        didPause: Bool
-    ) {
+        // Fire CoreAudio rate switch and Music pause in parallel so their
+        // latencies overlap instead of stacking sequentially.
         let ok = CoreAudioHelper.setNominalSampleRate(of: deviceID, to: target)
         if !ok {
             pendingSwitch = nil
-            if didPause {
-                musicController.resume()
+        }
+
+        if shouldPause {
+            if ok {
+                pendingResume = PendingResume(
+                    deviceID: deviceID,
+                    targetRate: target,
+                    generation: generation,
+                    didPause: nil,
+                    rateConfirmed: false
+                )
+                // Fallback so playback never stays paused if a device doesn't
+                // send a CoreAudio rate-change notification.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                    guard let self, let resume = self.pendingResume,
+                        resume.generation == generation,
+                        resume.didPause == true
+                    else { return }
+                    self.pendingResume = nil
+                    self.musicController.resume()
+                }
             }
-        } else if didPause {
-            pendingResume = (deviceID, target, generation)
-            // Fallback so playback never stays paused if a device doesn't send
-            // a CoreAudio rate-change notification.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                guard let self, self.pendingResume?.generation == generation else { return }
-                self.pendingResume = nil
-                self.musicController.rewindAndPlay()
+            musicController.pauseIfPlaying { [weak self] didPause in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if !ok {
+                        if didPause { self.musicController.resume() }
+                        return
+                    }
+                    guard var resume = self.pendingResume, resume.generation == generation else {
+                        return
+                    }
+                    resume.didPause = didPause
+                    self.pendingResume = resume
+                    self.maybeScheduleResume(generation: generation)
+                }
             }
         }
+
         // Re-read after a moment; some devices take time to settle.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             self?.refreshDevices()
         }
         // Don't permanently suppress retries if a device never sends a rate
@@ -220,6 +227,25 @@ final class SwitchController: ObservableObject {
             self.pendingSwitch = nil
         }
         record(switched: ok, from: current, to: target)
+    }
+
+    private func maybeScheduleResume(generation: Int) {
+        guard let resume = pendingResume, resume.generation == generation else { return }
+        if resume.didPause == false {
+            pendingResume = nil
+            return
+        }
+        guard resume.didPause == true && resume.rateConfirmed else { return }
+        pendingResume = nil
+        let delay = Double(settleDelayMs) / 1000.0
+        if delay <= 0 {
+            musicController.resume()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.pendingSwitchGeneration == generation else { return }
+                self.musicController.resume()
+            }
+        }
     }
 
     /// Exact match if the device supports it; otherwise the highest supported

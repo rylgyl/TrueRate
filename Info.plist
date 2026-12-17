@@ -25,6 +25,6 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>TrueRate pauses and restarts Apple Music at 0:00 during sample rate changes so your DAC can lock cleanly without clipping the start of the track.</string>
+	<string>TrueRate pauses and resumes Apple Music during sample rate changes so your DAC can lock cleanly without clipping the start of the track.</string>
 </dict>
 </plist>

@@ -116,11 +116,24 @@ struct MenuView: View {
             .controlSize(.small)
 
             Toggle(isOn: $controller.pauseOnSwitch) {
-                Text("Pause & restart track at 0:00 on switch")
+                Text("Pause briefly on sample rate switch")
             }
             .toggleStyle(.switch)
             .controlSize(.small)
             .disabled(!controller.autoSwitch)
+
+            if controller.pauseOnSwitch {
+                Picker("DAC settle delay", selection: $controller.settleDelayMs) {
+                    Text("0 ms").tag(0)
+                    Text("100 ms").tag(100)
+                    Text("150 ms").tag(150)
+                    Text("300 ms").tag(300)
+                    Text("500 ms").tag(500)
+                }
+                .font(.caption)
+                .controlSize(.small)
+                .disabled(!controller.autoSwitch)
+            }
 
             Picker("Output device", selection: pinnedSelection) {
                 Text("System default").tag(AudioDeviceID(0))
