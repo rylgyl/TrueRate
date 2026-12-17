@@ -115,6 +115,13 @@ struct MenuView: View {
             .toggleStyle(.switch)
             .controlSize(.small)
 
+            Toggle(isOn: $controller.pauseOnSwitch) {
+                Text("Pause & restart track at 0:00 on switch")
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .disabled(!controller.autoSwitch)
+
             Picker("Output device", selection: pinnedSelection) {
                 Text("System default").tag(AudioDeviceID(0))
                 ForEach(controller.devices) { device in

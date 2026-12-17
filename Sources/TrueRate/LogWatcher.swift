@@ -11,12 +11,20 @@ final class LogWatcher {
         let sampleRate: Int
         let bitDepth: Int?
         let codec: String?
+        let isTrackStart: Bool
+
+        init(sampleRate: Int, bitDepth: Int?, codec: String?, isTrackStart: Bool = false) {
+            self.sampleRate = sampleRate
+            self.bitDepth = bitDepth
+            self.codec = codec
+            self.isTrackStart = isTrackStart
+        }
     }
 
     enum LogEvent: Equatable {
         case queueCreated(queueID: String?, sampleRate: Int, codec: String, threadID: Int64?)
         case decoderFormat(sampleRate: Int, bitDepth: Int, codec: String, threadID: Int64?)
-        case queueStarted(queueID: String)
+        case queueStarted(queueID: String, mediaStartTime: Double?)
     }
 
     /// Correlates AudioQueue creation, ALAC decoder format lines, and queue
@@ -62,9 +70,16 @@ final class LogWatcher {
                 }
                 return nil
 
-            case let .queueStarted(queueID):
+            case let .queueStarted(queueID, mediaStartTime):
                 activeQueueID = queueID
-                guard let detection = stagedQueues[queueID] else { return nil }
+                guard let staged = stagedQueues[queueID] else { return nil }
+                let isStart = mediaStartTime.map { $0 < 1.0 } ?? false
+                let detection = Detection(
+                    sampleRate: staged.sampleRate,
+                    bitDepth: staged.bitDepth,
+                    codec: staged.codec,
+                    isTrackStart: isStart
+                )
                 lastActiveDetection = detection
                 return detection
             }
@@ -118,7 +133,7 @@ final class LogWatcher {
         pattern: #"Input format:\s+\d+ ch,\s+(\d+) Hz,\s+(\w+).*?from (\d+)-bit source"#)
     // "[0x7a1d659800:0x7a1f51ce00:0x7a3ba39900] RP/FT.127 starting active audio queue mediaStartTime:0.000 ..."
     private static let startRegex = try! NSRegularExpression(
-        pattern: #"\]\s+(\S+)\s+starting active audio queue"#)
+        pattern: #"\]\s+(\S+)\s+starting active audio queue(?:.*?mediaStartTime:([0-9.]+))?"#)
 
     func start() {
         shouldRun = true
@@ -201,11 +216,20 @@ final class LogWatcher {
                 // finished loading, resolve that active queue first.
                 let detection: Detection?
                 if let liveActive = self.tracker.activeQueueID,
-                    let resolved = self.tracker.process(.queueStarted(queueID: liveActive))
+                    let resolved = self.tracker.process(
+                        .queueStarted(queueID: liveActive, mediaStartTime: nil))
                 {
                     detection = resolved
+                } else if let hist = historyTracker.lastActiveDetection {
+                    // Never pause/rewind an already-playing track on startup.
+                    detection = Detection(
+                        sampleRate: hist.sampleRate,
+                        bitDepth: hist.bitDepth,
+                        codec: hist.codec,
+                        isTrackStart: false
+                    )
                 } else {
-                    detection = historyTracker.lastActiveDetection
+                    detection = nil
                 }
                 if let detection {
                     self.onDetect?(detection)
@@ -247,7 +271,8 @@ final class LogWatcher {
         if let m = startRegex.firstMatch(in: message, range: range),
             let idRange = Range(m.range(at: 1), in: message)
         {
-            return .queueStarted(queueID: String(message[idRange]))
+            let startTime = Range(m.range(at: 2), in: message).flatMap { Double(message[$0]) }
+            return .queueStarted(queueID: String(message[idRange]), mediaStartTime: startTime)
         }
         if let m = decoderRegex.firstMatch(in: message, range: range),
             let rateRange = Range(m.range(at: 1), in: message),
